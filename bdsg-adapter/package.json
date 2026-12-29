@@ -1,0 +1,9 @@
+{
+  "name": "bdsg-developer-adapter",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "openid-client": "6.9.1"
+  }
+}

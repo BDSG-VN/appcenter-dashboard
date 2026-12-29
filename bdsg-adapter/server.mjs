@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { timingSafeEqual } from 'node:crypto';
 import { openStore, HttpError, fail, FIXTURE_MIME } from './store.mjs';
+import { buildAuth, settings as oidcSettings } from './auth.mjs';
 
 const UUID_SEG='([0-9a-f-]{36})';
 const STATIC = {
@@ -36,17 +37,20 @@ async function json(req,max=8192){
 }
 function queryKeys(url,allowed){for(const k of url.searchParams.keys())if(!allowed.includes(k)||url.searchParams.getAll(k).length!==1)fail(400,'invalid_query')}
 function safeEqual(a,b){const x=Buffer.from(a),y=Buffer.from(b);return x.length===y.length&&timingSafeEqual(x,y);}
-export async function start({stateDir,port=0,host='127.0.0.1',publicOrigin,qaTokens,qa=false}={}){
+export async function start({stateDir,port=0,host='127.0.0.1',publicOrigin,qaTokens,qa=false,oidcConfig=null,allowDraftWrites=false}={}){
   if(!stateDir)throw new Error('Explicit stateDir required');
   if(qa){
     if(host!=='127.0.0.1')throw new Error('Synthetic mode requires loopback');
     if(!qaTokens||Object.keys(actors).some(k=>typeof qaTokens[k]!=='string'||! /^[0-9a-f]{64}$/.test(qaTokens[k])))throw new Error('Synthetic fixture auth requires four ephemeral tokens');
     if(new Set(Object.values(qaTokens)).size!==4)throw new Error('Synthetic identities must have distinct tokens');
   }
+  if(oidcConfig&&(qa||publicOrigin!==oidcConfig.origin))throw new Error('OIDC config requires non-QA exact origin');
+  const realAuth=await buildAuth(oidcConfig);
   let store,origin;
   const counters=new Map();
   const limit=(key,max)=>{const t=Date.now(),r=counters.get(key);if(!r||t-r.time>=60000){counters.set(key,{time:t,count:1});return;}if(++r.count>max)fail(429,'rate_limited');};
   const auth=req=>{
+    if(realAuth){const actor=realAuth.authorize(req);limit(actor.id,100);return actor;}
     if(!qa)fail(503,'developer_auth_not_configured','BDSG ID client is not configured. Developer operations are locked.');
     const token=header(req,'authorization');
     if(!token||!/^Bearer [0-9a-f]{64}$/.test(token))fail(401,'authentication_required');
@@ -61,7 +65,7 @@ export async function start({stateDir,port=0,host='127.0.0.1',publicOrigin,qaTok
       const url=new URL(req.url,origin),path=url.pathname,method=req.method;
       if(url.origin!==origin||/%[0-9a-f]{2}/i.test(path))fail(400,'invalid_path');
       if(path.startsWith('/api/v1/apps/')||path.startsWith('/api/v1/artifacts/'))limit('public',1000);
-      if(method==='GET'&&path==='/_health')return reply(res,200,store.health());
+      if(method==='GET'&&path==='/_health')return reply(res,200,{...store.health(),...(realAuth?{mode:'oidc-gated',auth:'configured',draft_writes:allowDraftWrites}:{} )});
       if(method==='GET'&&path==='/api/v1/apps/search'){
         queryKeys(url,['q','platform','limit','cursor']);const raw=url.searchParams.get('limit');if(raw!==null&&!/^\d{1,3}$/.test(raw))fail(400,'invalid_limit');
         return reply(res,200,store.publicSearch({q:url.searchParams.get('q')??'',platform:url.searchParams.get('platform')??'',limit:raw===null?24:Number(raw),cursor:url.searchParams.get('cursor')??undefined}));
@@ -70,8 +74,9 @@ export async function start({stateDir,port=0,host='127.0.0.1',publicOrigin,qaTok
       if(method==='GET'&&m){queryKeys(url,[]);return reply(res,200,store.publicReleases(m[1]));}
       m=path.match(new RegExp('^/api/v1/artifacts/'+UUID_SEG+'/download$'));
       if((method==='GET'||method==='HEAD')&&m){queryKeys(url,[]);const a=store.download(m[1]);secure(res);res.statusCode=200;res.setHeader('Content-Type','application/octet-stream');res.setHeader('Content-Disposition','attachment; filename="'+a.filename+'"');res.setHeader('Content-Length',a.body.length);res.setHeader('X-Artifact-SHA256',a.sha256);return res.end(method==='HEAD'?undefined:a.body);}
-      if(method==='GET'&&path==='/api/v1/developer/session'){const actor=auth(req);return reply(res,200,{role:actor.role,display_name:actor.display,mode:'synthetic-staging'});}
+      if(method==='GET'&&path==='/api/v1/developer/session'){const actor=auth(req);return reply(res,200,{role:actor.role,display_name:actor.display,mode:realAuth?'oidc-gated':'synthetic-staging',...(realAuth?{csrf:actor.csrf,draft_writes:allowDraftWrites}:{} )});}
       if(method==='GET'&&path==='/api/v1/developer/apps')return reply(res,200,{apps:store.ownApps(auth(req))});
+      if(realAuth&&!['GET','HEAD'].includes(method)&&(path.startsWith('/api/v1/developer/')||path.startsWith('/api/v1/reviewer/')||path.startsWith('/api/v1/scanner/'))){auth(req);if(!allowDraftWrites||path!=='/api/v1/developer/apps'||method!=='POST')fail(503,'release_writes_disabled');}
       if(method==='POST'&&path==='/api/v1/developer/apps'){const actor=auth(req);return reply(res,201,store.createApp(actor,await json(req),key(req)));}
       m=path.match(new RegExp('^/api/v1/developer/apps/'+UUID_SEG+'/releases$'));
       if(method==='GET'&&m)return reply(res,200,{releases:store.ownReleases(auth(req),m[1])});
@@ -87,6 +92,9 @@ export async function start({stateDir,port=0,host='127.0.0.1',publicOrigin,qaTok
       if(method==='POST'&&m){const actor=auth(req);return reply(res,200,store.review(actor,m[1],await json(req),key(req)));}
       m=path.match(new RegExp('^/api/v1/reviewer/releases/'+UUID_SEG+'/publish$'));
       if(method==='POST'&&m)return reply(res,200,store.publish(auth(req),m[1],key(req)));
+      if(realAuth&&method==='GET'&&path==='/auth/login'){queryKeys(url,[]);limit('oidc-start',60);const f=await realAuth.login();secure(res);res.statusCode=302;res.setHeader('Location',f.location);res.setHeader('Set-Cookie',f.cookie);return res.end();}
+      if(realAuth&&method==='GET'&&path==='/auth/callback'){limit('oidc-callback',60);const f=await realAuth.callback(req,url);secure(res);res.statusCode=303;res.setHeader('Location',f.location);res.setHeader('Set-Cookie',f.cookies);return res.end();}
+      if(realAuth&&method==='POST'&&path==='/auth/logout'){queryKeys(url,[]);const c=realAuth.logout(req);secure(res);res.setHeader('Set-Cookie',c);return reply(res,200,{ok:true});}
       if(method==='GET'&&path==='/auth/login')return reply(res,503,{error:'oidc_not_configured',message:'BDSG ID đăng nhập chưa bật tại môi trường thử nghiệm.'});
       if((method==='GET'||method==='HEAD')&&Object.hasOwn(STATIC,path)){
         const [file,mime]=STATIC[path],body=readFileSync(new URL('./public/'+file,import.meta.url));secure(res);res.statusCode=200;res.setHeader('Content-Type',mime);res.setHeader('Content-Length',body.length);return res.end(method==='HEAD'?undefined:body);
@@ -114,7 +122,7 @@ if(process.argv[1]===fileURLToPath(import.meta.url)){
   // No fixture or developer auth enabled from default CLI. Explicit state and bind only.
   const args=process.env;
   if(!args.BDSG_DEVELOPER_STATE)throw new Error('BDSG_DEVELOPER_STATE required');
-  const h=await start({stateDir:args.BDSG_DEVELOPER_STATE,port:Number(args.BDSG_DEVELOPER_PORT||4177),host:args.BDSG_ALLOW_LOCKED_CONTAINER_BIND==='1'?'0.0.0.0':'127.0.0.1',publicOrigin:args.BDSG_DEVELOPER_ORIGIN,qa:false});
+  const h=await start({stateDir:args.BDSG_DEVELOPER_STATE,port:Number(args.BDSG_DEVELOPER_PORT||4177),host:args.BDSG_ALLOW_LOCKED_CONTAINER_BIND==='1'?'0.0.0.0':'127.0.0.1',publicOrigin:args.BDSG_DEVELOPER_ORIGIN,qa:false,oidcConfig:oidcSettings(args),allowDraftWrites:args.BDSG_DEVELOPER_DRAFT_WRITES==='1'});
   console.log('BDSG Developer locked mode; auth not configured');
   process.on('SIGTERM',()=>h.close().then(()=>process.exit(0)));
 }

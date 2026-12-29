@@ -2,15 +2,23 @@
 const el=id=>document.getElementById(id);
 const text=(node,value)=>{node.textContent=value??'';return node;};
 const mk=(tag,value,cls)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(value!=null)n.textContent=value;return n;};
-const key=()=>crypto.randomUUID();
+const key=()=>crypto.randomUUID();let csrf=null;
 function message(value){const n=el('message');if(n)n.textContent=value;}
 async function api(path,{method='GET',data,body,mime,idempotency=false}={}){
   const headers={};if(data!==undefined){headers['Content-Type']='application/json';body=JSON.stringify(data);}if(mime)headers['Content-Type']=mime;
-  if(idempotency)headers['Idempotency-Key']=key();
+  if(idempotency)headers['Idempotency-Key']=key();if(csrf&&!['GET','HEAD'].includes(method))headers['X-BDSG-CSRF']=csrf;
   const response=await fetch(path,{method,headers,body,credentials:'same-origin',cache:'no-store'});
   const result=await response.json().catch(()=>({error:'invalid_response'}));
   if(!response.ok)throw new Error(result.message||result.error||('HTTP '+response.status));
   return result;
+}
+function installLogout(session){
+  if(session.mode!=='oidc-gated')return;
+  const link=document.querySelector('header a[href="/auth/login"]');
+  if(!link)return;
+  const b=mk('button','\u0110\u0103ng xu\u1ea5t','button outline');b.type='button';
+  b.addEventListener('click',async()=>{b.disabled=true;try{await api('/auth/logout',{method:'POST'});csrf=null;location.assign('/');}catch(e){message(e.message);b.disabled=false;}});
+  link.replaceWith(b);
 }
 function setEnabled(form,enabled){if(!form)return;for(const n of form.elements)n.disabled=!enabled;}
 let currentApp=null;
@@ -43,7 +51,7 @@ async function dashboard(){
     const session=await api('/api/v1/developer/session');
     if(session.role!=='publisher')throw new Error('Yêu cầu vai trò nhà phát triển');
     text(el('authnotice'),session.display_name+' · Tài khoản giả lập độc lập, không dùng dữ liệu thật.');
-    setEnabled(f,true);setEnabled(rf,true);await loadApps();
+    csrf=session.csrf||null;installLogout(session);if(session.mode==='oidc-gated'){text(el('authnotice'),'BDSG ID: \u0111\u00e3 x\u00e1c minh. T\u1ea3i t\u1ec7p th\u1eadt v\u00e0 ph\u00e1t h\u00e0nh ch\u01b0a b\u1eadt.');setEnabled(f,session.draft_writes===true);setEnabled(rf,false);}else{setEnabled(f,true);setEnabled(rf,true);}await loadApps();
   }catch(e){text(el('authnotice'),'Chưa có quyền nhà phát triển: '+e.message);return;}
   f.addEventListener('submit',async e=>{
     e.preventDefault();const values=new FormData(f);
@@ -86,7 +94,7 @@ async function review(){
       row.append(actions);list.append(row);
     }
   }
-  try{const s=await api('/api/v1/developer/session');if(s.role!=='reviewer')throw new Error('Yêu cầu vai trò kiểm duyệt độc lập');await render();}
+  try{const s=await api('/api/v1/developer/session');csrf=s.csrf||null;installLogout(s);if(s.role!=='reviewer')throw new Error('Yêu cầu vai trò kiểm duyệt độc lập');await render();}
   catch(e){list.replaceChildren(mk('p','Chưa có quyền kiểm duyệt: '+e.message));}
 }
 async function main(){
